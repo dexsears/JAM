@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JAM</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600&family=Hanken+Grotesk:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="style.css"></head>
+<body>
+<header class="top"><a class="brand" href="/" aria-label="JAM home">JAM<b aria-hidden="true">.</b></a><nav id="nav" aria-label="Main"></nav>
+<div class="tools"><button id="status" class="chip" type="button" aria-live="polite" title="Your grades are saved in this browser">Saved</button><button class="btn ghost sm" id="rules" type="button">Grading rules</button></div></header>
+<div id="banner" class="banner" role="alert" hidden></div>
+<main id="view" tabindex="-1"><p class="mute">Loading your grades…</p></main>
+<footer class="foot"><button class="linkbtn" id="about" type="button">About</button> <button class="linkbtn" id="databtn" type="button">Your data</button></footer>
+<dialog id="about-dlg"><form method="dialog"><h2>About JAM</h2>
+<p>JAM is short for Junard’s Academic Manager. It keeps your scores, works out your grades and semester GWA, and helps you plan what you need next.</p>
+<p class="mute small">JUNARD, the assistant inside JAM, stands for Just Ur Very Nerdy Assistant, Relatively Decent.</p>
+<p class="mute small">Your grades are saved in this browser on this device. If you ask JUNARD a question, a summary of your subjects and scores is sent to the AI so it can answer. Export a backup from Your data before you clear browser data or switch devices. The grade scale is the USeP Student Handbook 2016 preset, which is not verified for this term.</p>
+<p class="mute small">Press 1 to 4 to switch between Overview, Subjects, Grade Planner and JUNARD.</p>
+<button class="btn">Done</button></form></dialog>
+<dialog id="dlg"><form method="dialog"><h2>Grading rules</h2>
+<label>Turn a percentage into a grade<select id="rnd"><option value="whole">Round to a whole number first (97.5% counts as 98%)</option><option value="exact">Keep the decimals</option></select></label>
+<label>Work I haven't scored yet<select id="pol"><option value="ignore">Leave it out of my grade</option><option value="zero">Count it as zero (worst case)</option></select></label>
+<p class="mute small" id="scaleinfo"></p><button class="btn">Done</button></form></dialog>
+<dialog id="data-dlg"><form method="dialog"><h2>Your data</h2>
+<p>JAM keeps your grades in this browser only. The one exception is when you ask JUNARD a question, which sends a summary of your subjects and scores to the AI. Your grades are not stored anywhere else, so a backup is the only way to move them to another device or get them back after clearing browser data.</p>
+<div class="unitsrow"><button class="btn" type="button" id="expbtn">Export a backup</button><button class="btn ghost" type="button" id="impbtn">Import a backup</button><input type="file" id="impfile" accept="application/json,.json" hidden></div>
+<p class="mute small">A backup is one plain <code>.json</code> file with your subjects, scores and settings. Importing a backup replaces everything currently in JAM.</p>
+<div class="dangerzone"><div><b>Start fresh</b><p class="mute small">Deletes every subject, score and setting saved in this browser.</p></div><button class="btn ghost sm danger" type="button" id="clrbtn">Clear all data</button></div>
+<button class="btn ghost">Done</button></form></dialog>
+<script src="engine.js"></script>
+<script>
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt=(n,d=2)=>n==null?"-":E.fixed(Number(n),d);
+const E=window.JAM; // engine.js: the grade math, written for this page instead of a server
+
+let D,SC,cur=0,timer,dirty=false,busy=false,tok=0;
+// JUNARD talks to a small proxy (worker.js) that holds the Groq key. Never put the key in this file.
+// After you deploy worker.js, paste its address here, for example "https://junard.yourname.workers.dev"
+const JUNARD_URL="https://junard.dsbucane.workers.dev";
+const ROUTES=[["overview","Overview"],["subjects","Subjects"],["planner","Grade Planner"],["adviser","JUNARD"]];
+const VIEWS={overview:viewOverview,subjects:viewSubjects,planner:viewPlanner,adviser:viewAdviser};
+
+/* ---------- feedback and saving ---------- */
+function banner(msg,label,fn,auto,ms){const b=$("#banner");b.innerHTML=`<span>${esc(msg)}</span>${label?`<button class="btn ghost sm" id="bact">${esc(label)}</button>`:""}`;b.hidden=false;
+ if(label)$("#bact").onclick=()=>{b.hidden=true;fn()};clearTimeout(banner.t);if(auto)banner.t=setTimeout(()=>b.hidden=true,ms||5000)}
+function status(t,c="",fade){const s=$("#status");clearTimeout(status.t);s.textContent=t;s.className="chip "+c;s.setAttribute("aria-label","Save status. "+(t||"Saved"));if(fade)status.t=setTimeout(()=>{if(!dirty&&!busy)status("Saved")},2500)}
+$("#status").onclick=()=>{if($("#status").classList.contains("bad"))flush()};
+function touch(){dirty=true;status("Saving…");clearTimeout(timer);timer=setTimeout(flush,400)}
+async function flush(){clearTimeout(timer);if(!dirty)return true;if(busy){timer=setTimeout(flush,200);return true}
+ busy=true;dirty=false;
+ try{E.save(D);busy=false;if(!$("#bact"))$("#banner").hidden=true;if(!dirty)status("All changes saved","ok",true);afterSave();return true}
+ catch(e){busy=false;dirty=true;status("Not saved. Tap to retry","bad");banner("This browser would not save your grades. Export a backup now so you don't lose them.","Export",exportData);return false}}
+addEventListener("beforeunload",e=>{if(dirty){e.preventDefault();e.returnValue=""}});
+
+/* ---------- undo: deletions stack up so one press brings them all back ---------- */
+const UNDO_MS=5000;let undos=[];
+function pushUndo(msg,fn){undos.push(fn);clearTimeout(pushUndo.t);pushUndo.t=setTimeout(()=>{undos=[]},UNDO_MS);
+ const n=undos.length;banner(n>1?`${n} items removed.`:`${msg}.`,"Undo",runUndo,true,UNDO_MS)}
+function runUndo(){const back=undos.splice(0).reverse();if(!back.length)return;$("#banner").hidden=true;
+ back.forEach(fn=>fn());banner(back.length>1?`Restored ${back.length} items.`:"Restored.","",null,true,UNDO_MS)}
+// Only redraw when that subject is still the one on screen.
+function redrawCur(s){if(D.subjects[cur]!==s||!$("#scores"))return;drawScores();if($("#cats"))drawCats()}
+
+/* ---------- backups, so your grades are not trapped in one browser ---------- */
+function exportData(){
+ const stamp=new Date().toISOString().slice(0,10);
+ const url=URL.createObjectURL(new Blob([JSON.stringify(D,null,2)],{type:"application/json"}));
+ const a=document.createElement("a");a.href=url;a.download=`jam-grades-${stamp}.json`;document.body.appendChild(a);a.click();
+ setTimeout(()=>{URL.revokeObjectURL(url);a.remove()},0);
+ const d=$("#data-dlg");if(d.open&&d.close)d.close();
+ banner("Backup downloaded. Keep it somewhere you can find it again.","",null,true)}
+async function importData(file){
+ let parsed;
+ try{parsed=JSON.parse(await file.text())}catch{return banner("That file is not a JAM backup. Nothing was changed.","",null,true)}
+ if(!parsed||!Array.isArray(parsed.subjects))return banner("That file is not a JAM backup. Nothing was changed.","",null,true);
+ const n=parsed.subjects.length;
+ if(!confirm(`Replace everything in JAM with this backup (${n} subject${n===1?"":"s"})?`))return;
+ try{D=E.sanitize(parsed);E.save(D)}catch{return banner("That backup could not be used. Nothing was changed.","",null,true)}
+ cur=0;P.sub=null;SC=E.scaleFor(D);
+ const d=$("#data-dlg");if(d.open&&d.close)d.close();
+ banner(`Imported ${n} subject${n===1?"":"s"}.`,"",null,true);
+ location.hash="#/overview";render()}
+/* ---------- starting over ---------- */
+function clearAll(){
+ const n=D.subjects.length;
+ const msg=n?`Delete all ${n} subject${n===1?"":"s"}, every score and your settings from this browser? Export a backup first if you may want them back.`:"Clear everything JAM has saved in this browser and start fresh?";
+ if(!confirm(msg))return;
+ const old=D;
+ clearTimeout(timer);dirty=false;busy=false;
+ try{E.clear()}catch{}
+ D={rounding:"whole",policy:"ignore",subjects:[]};
+ try{E.save(D)}catch{}
+ SC=E.scaleFor(D);cur=0;P.sub=null;counts.clear();
+ const d=$("#data-dlg");if(d.open&&d.close)d.close();
+ status("Saved","ok",true);
+ banner("All data cleared. JAM is empty and ready for a fresh start.","Undo",()=>{D=old;try{E.save(D)}catch{}SC=E.scaleFor(D);cur=0;location.hash="#/overview";render()},true);
+ if(location.hash==="#/overview"||!location.hash)render();else location.hash="#/overview";
+}
+function afterSave(){const r=parse();if(r.page==="subjects"&&typeof r.id==="number")live();else if(r.page==="overview")viewOverview();else if(r.page==="planner"&&$("#psub")){runTarget();runWhat()}}
+
+/* ---------- routing ---------- */
+function parse(){const h=location.hash.replace(/^#\/?/,"").split("/");const raw=h[1];
+ return{page:VIEWS[h[0]]?h[0]:"overview",id:raw===undefined||raw===""?null:(raw==="new"?"new":+raw)}}
+const ICONS={
+ overview:'<svg viewBox="0 0 24 24" aria-hidden="true"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>',
+ subjects:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></svg>',
+ planner:'<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>',
+ adviser:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>'};
+function drawNav(page){$("#nav").innerHTML=ROUTES.map(([k,l],i)=>`<a href="#/${k}" ${k===page?'aria-current="page"':""}>${ICONS[k]||""}<span>${l}</span><kbd aria-hidden="true">${i+1}</kbd></a>`).join("")}
+async function render(){const t=++tok;if(!(await flush()))return;const r=parse();drawNav(r.page);$("#view").classList.toggle("wide",r.page==="overview");document.title=ROUTES.find(x=>x[0]===r.page)[1]+" · JAM";
+ try{await VIEWS[r.page](r.id,t)}catch(e){if(t===tok)$("#view").innerHTML=`<div class="msg bad">${esc(e.message)}</div>`}
+ if(t===tok){$("#view").focus({preventScroll:true});window.scrollTo(0,0)}}
+async function boot(){try{D=E.load();SC=E.scaleFor(D)}
+ catch(e){$("#view").innerHTML=`<div class="msg bad">${esc(e.message)}</div><p><button class="btn" onclick="location.reload()">Try again</button></p>`;return}
+ if(!location.hash)history.replaceState(null,"","#/overview");addEventListener("hashchange",render);render()}
+
+/* ---------- shared pieces ---------- */
+const fmtU=n=>String(+Number(n).toFixed(2));
+const unitsText=r=>`${fmtU(r.total_units)} unit${r.total_units===1?"":"s"}${r.lab_units>0&&r.lecture_units>0?` (${fmtU(r.lecture_units)} lecture + ${fmtU(r.lab_units)} lab)`:r.lab_units>0?" (lab)":""}${r.nstp?" · NSTP":""}`;
+const utotalText=s=>{const t=s.lecture_units+s.lab_units;return t===0?"0 units. This subject adds no weight to your GWA.":`${fmtU(t)} unit${t===1?"":"s"} total${s.lab_units>0?` (${fmtU(s.lecture_units)} lecture + ${fmtU(s.lab_units)} lab)`:""}`};
+const bar=p=>`<div class="bar"><i style="width:${p==null?0:Math.max(0,Math.min(100,p))}%"></i></div>`;
+const RM=matchMedia("(prefers-reduced-motion: reduce)"),counts=new Map();
+function animateCounts(root){if(!root||RM.matches||!root.querySelectorAll)return;
+ root.querySelectorAll("[data-count]").forEach(el=>{const to=parseFloat(el.dataset.count),node=el.firstChild;if(!isFinite(to)||!node||node.nodeType!==3)return;
+  const from=counts.has(el.dataset.ckey)?counts.get(el.dataset.ckey):0;counts.set(el.dataset.ckey,to);
+  if(from===to){node.nodeValue=fmt(to);return}
+  cancelAnimationFrame(el._raf||0);const t0=performance.now(),dur=1100;
+  const step=t=>{const p=Math.min(1,(t-t0)/dur),e=p<.5?4*p*p*p:1-Math.pow(-2*p+2,3)/2;node.nodeValue=fmt(from+(to-from)*e);
+   if(p<1)el._raf=requestAnimationFrame(step);else node.nodeValue=fmt(to)};
+  el._raf=requestAnimationFrame(step)})}
+const subjectHead=`<div class="rowhead"><span>Subject</span><span>Progress</span><span>Percent</span><span>Grade</span></div>`;
+const subjectRows=rows=>rows.length?subjectHead+rows.map((r,i)=>`<a class="row" href="#/subjects/${i}"><div class="nm">${esc(r.name)}<small>${unitsText(r)}</small></div>${bar(r.pct)}<div class="num">${r.pct==null?"-":fmt(r.pct)+"%"}</div><div class="num">${esc(r.grade||"-")}</div></a>`).join(""):"";
+const addForm=()=>`<form id="addf" class="addf"><label class="grow">Subject name<input id="newname" placeholder="For example, Introduction to Computing" autocomplete="off" required></label><label class="units">Lecture units<input id="newlec" type="number" min="0" step="any" value="3"></label><label class="units">Lab units<input id="newlab" type="number" min="0" step="any" value="0"></label><button class="btn">Add subject</button><a class="btn ghost" href="#/subjects">Cancel</a></form>`;
+function ladder(p){const pos=v=>Math.max(0,Math.min(100,(v-70)/30*100));
+ return `<div class="ladder"><div class="track"><div class="fill" style="width:${pos(p)}%"></div><div class="marker" style="left:${pos(p)}%"></div>${SC.bands.map(([lo,g])=>`<span class="tick" style="left:${pos(lo)}%">${esc(g)}</span>`).join("")}</div></div>`}
+
+/* ---------- overview ---------- */
+function reasons(r){const w=[];
+ if(r.errors)w.push({t:"Setup problem. "+r.error,hard:1});
+ else{if(r.grade&&r.grade===SC.below_grade)w.push({t:"Currently below the lowest grade band.",hard:1});
+  if(!r.assessments)w.push({t:"No scores yet.",hard:1});else if(r.ungraded)w.push({t:`${r.ungraded} score${r.ungraded>1?"s are":" is"} still empty.`})}
+ return w}
+const gwaStatus=r=>r.status==="counted"?(r.final?"Counted":`Counted, not final. ${r.reason||""}`):r.reason||"";
+function gwaSub(g){if(g.status==="none")return "Record a score in a subject and your GWA shows up here.";
+ if(g.status==="final")return `All ${g.counted} subject${g.counted>1?"s":""} that count are final.`;
+ return `Provisional. Based on ${g.counted} of ${g.eligible} subjects that count, and it can still change. Mark a subject final when its grade is final.`}
+const HONORS=[["Summa","Summa Cum Laude",1,1.2],["Magna","Magna Cum Laude",1.21,1.45],["Cum laude","Cum Laude",1.46,1.75]];
+function honorsRuler(g){const MAX=2.25,p=v=>Math.max(0,Math.min(100,(v-1)/(MAX-1)*100)),v=g.gwa==null?null:parseFloat(g.gwa);
+ const edges=[1,1.2,1.45,1.75],segs=HONORS.map((h,i)=>`<i class="hr-seg s${i+1}" style="width:${p(edges[i+1])-p(edges[i])}%"></i>`).join("");
+ const labels=HONORS.map((h,i)=>`<span style="left:${(p(edges[i])+p(edges[i+1]))/2}%"><b>${h[0]}</b><i class="rg"><br>${h[2].toFixed(2)}–${h[3].toFixed(2)}</i></span>`).join("");
+ const hit=v==null?null:HONORS.find(h=>v>=h[2]&&v<=h[3]);
+ const line=v==null?"":hit?`On this semester's numbers you are inside the ${hit[1]} range.`:`${(Math.round((v-1.75)*100)/100).toFixed(2)} above the Cum Laude cutoff of 1.75.`;
+ return `<div class="hr"><div class="hr-track" role="img" aria-label="${v==null?"GWA scale from 1.00 to 2.25":`GWA ${g.gwa} on a scale from 1.00 to 2.25`}, with the Latin honors ranges marked">${segs}${v==null?"":`<b class="hr-mark" style="left:${p(v)}%"></b>`}</div><div class="hr-labels" aria-hidden="true">${labels}</div>
+ <p class="tsub">${line?line+" ":""}Honors count your whole program and need no dropped, incomplete or failed subjects (USeP Student Handbook 2016).</p></div>`}
+function standing(o,ev){const pos=v=>Math.max(0,Math.min(100,(v-70)/30*100)),B=SC.bands;
+ const gl=B.map(([lo])=>`<span class="gl" style="left:${pos(lo)}%"></span>`).join("");
+ const al=`<span class="al first" style="left:0">${esc(SC.below_grade||"")}</span>`+B.map(([lo,gr])=>`<span class="al" style="left:${pos(lo)}%">${esc(gr)}</span>`).join("");
+ const rows=o.rows.map((r,i)=>{const e=ev[i],nx=e.next&&e.percentage!=null?e.percentage+e.next.points:null;
+  const bar_=e.percentage==null?`<span class="none">No scores yet</span>`:`<i class="fb" style="width:${pos(e.percentage)}%"></i>${nx==null?"":`<b class="nx" style="left:${pos(nx)}%" title="${esc(e.next.grade)} starts at ${fmt(nx)}%"></b>`}`;
+  return `<div class="crow"><a class="cn" href="#/subjects/${i}">${esc(r.name)}<small>${unitsText(r)}</small></a><div class="cb${e.percentage==null?" empty":""}" aria-hidden="true">${gl}${bar_}</div><div class="cv"><span class="num">${r.pct==null?"-":fmt(r.pct)+"%"}</span><span class="num gr">${esc(r.grade||"-")}</span></div></div>`}).join("");
+ return `<div class="chart"><div class="crow axis"><span></span><div class="c-axis" aria-hidden="true">${al}</div><span></span></div>${rows}</div>`}
+async function viewOverview(_,t){
+ const empty=!D.subjects.length;
+ const o=empty?{rows:[],semester:{status:"none",gwa:null,rows:[]}}:E.overview(D);
+ if(t!==undefined&&t!==tok)return;
+ const g=o.semester,ev=empty?[]:D.subjects.map(s=>E.evaluate(s,D)),n=o.rows.length;
+ const gwaTile=`<section class="tile t-gwa"><div class="eyebrow">Semester GWA</div><div class="hero-row"><div class="big"${g.gwa==null?"":` data-count="${g.gwa}" data-ckey="gwa"`}>${g.gwa??"-"}</div>${g.status==="none"?"":`<span class="state ${g.status}">${g.status==="final"?"Final":"Provisional"}</span>`}</div><p class="tsub">${gwaSub(g).replace(/^(Provisional|Final)\.\s*/,"")}</p>${honorsRuler(g)}</section>`;
+ $("#view").innerHTML=`<h1>Overview</h1><p class="sub">Your semester at a glance. Open a subject to change its scores.</p>
+ <div class="kpis">${gwaTile}</div>
+ <section class="panel"><div class="phead"><h2>Where each subject stands</h2><span class="mute small">Lower grades are better. The orange mark is where the next grade starts.</span></div>
+  ${n?standing(o,ev):`<p class="mute">No subjects yet. Add your first one and its bar shows up here.</p><p><a class="btn" href="#/subjects/new">Add subject</a> <button class="linkbtn" type="button" data-do="import">Import a backup</button></p>`}</section>`;
+ animateCounts($("#view"))}
+
+/* ---------- subjects ---------- */
+async function viewSubjects(id,t){
+ if(typeof id==="number"&&D.subjects[id]){cur=id;return viewDetail(id)}
+ const o=D.subjects.length?E.overview(D):{rows:[]};if(t!==tok)return;
+ const adding=id==="new";
+ $("#view").innerHTML=`<h1>Subjects</h1><p class="sub">Everything you're taking this semester. Open a subject to record scores and see its grade.</p>`
+ +(adding?`<div class="addbox"><div class="eyebrow">New subject</div>${addForm()}</div>`:`<p style="margin:26px 0 0"><a class="btn lg" href="#/subjects/new">Add subject</a></p>`)
+ +`<div style="margin-top:28px">${subjectRows(o.rows)}</div>`
+ +(o.rows.length?"":`<p class="mute" style="margin-top:24px">No subjects yet. Press <b>Add subject</b> to start your semester.</p>`);
+ if(adding)setTimeout(()=>$("#newname").focus(),0)}
+function viewDetail(i){const s=D.subjects[i];const wsum=s.categories.reduce((n,c)=>n+(+c.weight||0),0);
+ const brkOpen=!s.categories.length||Math.abs(wsum-100)>1e-6;
+ $("#view").innerHTML=`<a class="back" href="#/subjects">&larr; All subjects</a>
+ <input id="sname" class="subname" value="${esc(s.name)}" aria-label="Subject name" title="Click to rename this subject">
+ <div class="unitbar"><label>Lecture units<input id="slec" type="number" min="0" step="any" value="${s.lecture_units}"></label><label>Lab units<input id="slab" type="number" min="0" step="any" value="${s.lab_units}"></label><p class="mute small" id="utotal">${utotalText(s)}</p></div>
+ <div class="standingrow"><div id="standing"></div>
+ <label class="finalbox"><input type="checkbox" id="sfinal" ${s.finalized?"checked":""}><span>Final grade<span class="mute small">Your GWA stays provisional until every subject that counts is final.</span></span></label></div>
+ <h2>Scores</h2><p class="wsum" id="wsum" aria-live="polite"></p><div id="scores" class="scoregrid"></div>
+ <details><summary>How your grade is calculated</summary><div id="calc"></div></details>
+ <details id="brk"${brkOpen?" open":""}><summary></summary><div id="cats"></div></details>
+ <details><summary>Subject options</summary><label class="check"><input type="checkbox" id="snstp" ${s.nstp?"checked":""}>NSTP subject. Not counted in the GWA.</label><p class="mute small">Deleting a subject removes all of its scores.</p><button class="btn ghost sm" data-act="delsub">Delete this subject</button></details>`;
+ drawScores();drawCats();live()}
+const oneShot=c=>/^(midterm|finals?)$/i.test(String(c.name).trim());
+const srow=(a,i,plain)=>`<div class="srow${plain?" single":""}">${plain?"":`<input data-a="${i}" data-f="name" value="${esc(a.name)}" placeholder="Name" aria-label="Score name">`}<input type="number" inputmode="decimal" min="0" step="any" data-a="${i}" data-f="earned" value="${a.earned??""}" placeholder="Score" aria-label="Your score"><span class="mute">/</span><input type="number" inputmode="decimal" min="1" step="any" data-a="${i}" data-f="max" value="${a.max}" aria-label="Out of"><button class="x" data-act="delasm" data-a="${i}" aria-label="Remove score">&times;</button></div>`;
+function drawScores(){const s=D.subjects[cur],pair=s.assessments.map((a,i)=>[a,i]);
+ const head=`<div class="srow sth"><span>Name</span><span>Score</span><span></span><span>Out of</span><span></span></div>`;
+ let h=s.categories.map((c,ci)=>{const rows=pair.filter(([a])=>a.category===c.name),single=oneShot(c);
+  const extra=single&&rows.length>1?`<p class="mute small">One semester has one ${esc(c.name)}. You have ${rows.length}, and they all count, so delete the extras.</p>`:"";
+  return `<section class="catblock"><div class="cathead"><h3>${esc(c.name)}</h3><div class="wctl" role="group" aria-label="Grading weight for ${esc(c.name)}"><label class="wval"><input type="number" inputmode="decimal" min="0" max="100" step="any" data-ci="${ci}" data-f="weight" value="${c.weight}" aria-label="Percent of grade for ${esc(c.name)}"><span class="pct" aria-hidden="true">%</span></label><span class="wstack"><button class="wbtn" type="button" data-act="wstep" data-ci="${ci}" data-d="5" aria-label="Increase ${esc(c.name)} weight by 5 percent">+</button><button class="wbtn" type="button" data-act="wstep" data-ci="${ci}" data-d="-5" aria-label="Decrease ${esc(c.name)} weight by 5 percent">&minus;</button></span></div><span class="catpct mute" data-chip="${ci}">no scores yet</span></div><p class="mute small wnote" data-wnote="${ci}"${+c.weight===0?"":" hidden"}>This category counts 0% of the grade, so scores here don't change your grade.</p>${rows.length&&!single?head:""}${rows.map(([a,i])=>srow(a,i,single)).join("")||`<p class="mute small">${single?`No ${esc(c.name.toLowerCase())} score yet.`:"Nothing here yet."}</p>`}${extra}${single&&rows.length?"":`<button class="btn ghost sm" data-act="addasm" data-c="${ci}">${single?`Add ${esc(c.name.toLowerCase())} score`:`Add score to ${esc(c.name)}`}</button>`}</section>`}).join("");
+ const orph=pair.filter(([a])=>!s.categories.some(c=>c.name===a.category));
+ if(orph.length)h+=`<section class="catblock"><div class="cathead"><h3>Not in a category<span class="mute small">Not counted until you choose one</span></h3></div>${orph.map(([a,i])=>`<select data-a="${i}" data-f="category" style="margin-bottom:8px"><option value="">Choose a category</option>${s.categories.map(c=>`<option>${esc(c.name)}</option>`).join("")}</select>${srow(a,i)}`).join("")}</section>`;
+ if(!s.categories.length)h=`<p class="mute">Add a category in Grading breakdown below to start recording scores.</p>`;
+ $("#scores").innerHTML=h;updateWsum()}
+function brkLine(){const s=D.subjects[cur],sum=$("#brk summary");if(!s||!sum)return;sum.innerHTML=`Grading breakdown <span class="mute small">${s.categories.map(c=>esc(c.name)+" "+c.weight+"%").join(" · ")||"No categories yet"}</span>`}
+function updateWsum(){const el=$("#wsum"),s=D.subjects[cur];if(!el||!s)return;
+ const t=s.categories.reduce((n,c)=>n+(+c.weight||0),0),ok=Math.abs(t-100)<1e-6;
+ el.className="wsum"+(ok?"":" bad");
+ el.textContent=ok?"Your categories add up to 100% of the grade.":`Your categories add up to ${+t.toFixed(2)}% of the grade. They need to add up to 100%.`}
+// One place to change a weight: updates the box you typed in, the matching
+// box in Grading breakdown, the 0% note and the running total.
+function syncWeight(ci,val,from){const s=D.subjects[cur],c=s&&s.categories[ci];if(!c)return;
+ c.weight=Math.max(0,Math.min(100,+val||0));
+ document.querySelectorAll(`[data-ci="${ci}"][data-f="weight"]`).forEach(el=>{if(el!==from)el.value=c.weight});
+ const note=document.querySelector(`[data-wnote="${ci}"]`);if(note)note.hidden=+c.weight!==0;
+ updateWsum();totals();brkLine()}
+function drawCats(){const s=D.subjects[cur];if(!s||!$("#cats"))return;brkLine();
+ $("#cats").innerHTML=`<p class="mute small">Each category counts for a share of the grade. The shares need to add up to 100%.</p><div class="crow th"><span>Category</span><span>Counts %</span><span>How scores combine</span><span></span></div>`
+ +s.categories.map((c,i)=>`<div class="crow"><input data-ci="${i}" data-f="name" data-old="${esc(c.name)}" value="${esc(c.name)}" aria-label="Category name"><input type="number" min="0" max="100" step="any" data-ci="${i}" data-f="weight" value="${c.weight}" aria-label="Percent of grade"><select data-ci="${i}" data-f="method" aria-label="How scores combine"><option value="total_points" ${c.method==="total_points"?"selected":""}>Add up all points</option><option value="average_percent" ${c.method==="average_percent"?"selected":""}>Average the percentages</option></select><button class="x" data-act="delcat" data-ci="${i}" aria-label="Delete category">&times;</button></div>`).join("")
+ +`<div id="tot" class="total"></div><button class="btn ghost sm" data-act="addcat">Add category</button><p class="mute small" style="margin-top:16px">Add up all points means 8/10 and 90/100 count as 98/110, or 89.09%. Average the percentages means they count as (80% + 90%) / 2, or 85%. Use whichever your professor says.</p>`;totals()}
+function totals(){const el=$("#tot");if(!el)return;const t=D.subjects[cur].categories.reduce((n,c)=>n+(+c.weight||0),0),ok=Math.abs(t-100)<1e-6;
+ el.className="total "+(ok?"ok":"bad");el.textContent=ok?"Total 100%":`Total ${+t.toFixed(2)}%. It needs to be 100%.`}
+async function live(){const i=cur;let r;try{r=E.evaluate(D.subjects[i],D)}catch(e){return banner(e.message,"Retry",live)}
+ if(parse().id!==i||!$("#standing"))return;const s=D.subjects[i];
+ const msgs=[...r.errors.map(m=>`<div class="msg bad">${esc(m)}</div>`),...r.warnings.filter(w=>!w.includes("standing so far")).map(m=>`<div class="msg warn">${esc(m)}</div>`),s.finalized&&r.percentage!=null&&r.weight_counted<100-1e-6?`<div class="msg warn">Marked final, but some categories have no scores yet, so it will not count as final in your GWA.</div>`:"",r.orphans?`<div class="msg warn">${r.orphans} score${r.orphans>1?"s":""} not in a category, so not counted.</div>`:"",r.warning?`<div class="msg warn">${esc(r.warning)}</div>`:""].join("")+(r.errors.length?`<p style="margin:8px 0 0"><button class="btn ghost sm" data-act="openbrk">Open grading breakdown</button></p>`:"");
+ $("#standing").innerHTML=msgs+(r.percentage==null?`<p class="mute">No scores yet. Add your first one below.</p>`
+  :`<div class="hero-row"><div class="big" data-count="${r.percentage}" data-ckey="sub${i}-pct">${fmt(r.percentage)}<small>%</small></div><span class="pill">${r.grade?"Grade "+esc(r.grade):"Grade undefined"}</span></div><p class="sub">Based on the ${+fmt(r.weight_counted,1)}% of your grade that has scores so far.${r.next?` ${fmt(r.next.points)} more points reaches ${esc(r.next.grade)}.`:""}</p>`);
+ r.rows.forEach((c,ci)=>{const el=document.querySelector(`[data-chip="${ci}"]`);if(el){el.textContent=c.percentage==null?"no scores yet":fmt(c.percentage,1)+"%";el.classList.toggle("mute",c.percentage==null)}});
+ animateCounts($("#standing"));
+ $("#calc").innerHTML=calcHTML(r)}
+function calcHTML(r){if(r.percentage==null)return `<p class="mute">Add a score to see how your grade is worked out.</p>`;
+ const pts=r.rows.reduce((n,c)=>n+(c.contribution||0),0),st=r.stats;
+ return `<p class="mute">Each category's percentage is multiplied by how much it counts. Then the pieces are added up.</p>`
+ +r.rows.map(c=>`<div class="cat"><div class="nm">${esc(c.name)}<small>${c.weight}% of grade</small></div>${bar(c.percentage)}<div class="num">${c.percentage==null?"-":fmt(c.percentage,1)+"%"}</div><div class="num">${c.contribution==null?"-":fmt(c.contribution)+" pts"}</div></div><div class="why">${esc(c.explanation)}</div>`).join("")
+ +`<p>Added up, that is ${fmt(pts)} out of the ${+fmt(r.weight_counted,1)} points that have scores, which is ${fmt(r.percentage)}%.</p>`
+ +ladder(r.percentage)+`<p class="mute small">The marker shows where you are. The ticks show where each grade starts.${D.rounding==="whole"?` Your percentage is rounded to ${r.used}% before it becomes a grade.`:""}</p>`
+ +(st?`<div class="stats">${[["Average score",st.mean],["Spread (std dev)",st.stdev],["Lowest",st.lowest],["Highest",st.highest]].map(([l,v])=>`<div class="stat"><span class="eyebrow">${l}</span><b>${fmt(v)}</b></div>`).join("")}</div>`:"")}
+
+/* ---------- grade planner ---------- */
+const P={sub:null};
+async function viewPlanner(_,t){
+ if(!D.subjects.length){$("#view").innerHTML=`<h1>Grade Planner</h1><p class="sub">The planner needs a subject with a few scores before it can tell you anything useful. Add one first, then come back here.</p><p style="margin-top:20px"><a class="btn lg" href="#/subjects/new">Add a subject</a></p>`;return}
+ if(P.sub==null||!D.subjects[P.sub])P.sub=cur<D.subjects.length?cur:0;
+ $("#view").innerHTML=`<h1>Grade Planner</h1><p class="sub">Pick a subject, say what's coming up, and JAM tells you the score you need to reach the grade you want.</p><div id="pnote"></div>
+ <section class="pstep"><h2 class="step"><span>1</span>Which subject?</h2><label>Subject<select id="psub">${D.subjects.map((s,i)=>`<option value="${i}" ${i===P.sub?"selected":""}>${esc(s.name)}</option>`).join("")}</select></label></section>
+ <section class="pstep"><h2 class="step"><span>2</span>What's coming up?</h2><label>Assessment<select id="pnext"></select></label>
+ <div id="pnew" class="form2" hidden><label>Category<select id="pcat"></select></label><label>Out of<input id="pmax" type="number" min="1" value="100"></label></div>
+ <p class="mute small">Choose one of your empty scores, or "Something not on my list yet" if you're planning one JAM doesn't have.</p></section>
+ <section class="pstep"><h2 class="step"><span>3</span>What grade do you want?</h2><label>Target<select id="pgoal">${SC.bands.map(([,g])=>`<option value="${esc(g)}">Grade ${esc(g)}</option>`).join("")}<option value="pct">A specific percentage</option></select></label>
+ <label id="pgp" hidden>Percentage<input id="pgpct" type="number" min="0" max="100" step="any" value="90"></label>
+ <p class="mute small">The grade you want in this subject once that assessment is graded.</p></section>
+ <div id="pneed" aria-live="polite"></div>
+ <h2 class="sect">What if I score…</h2><p class="mute small" style="margin-bottom:12px">Not a plan, just a preview. Drag the slider or type a score to see where your grade would land.</p><div id="pwhat"></div>`;
+ await fillPlanner(true,t)}
+function nextOptions(){const s=D.subjects[P.sub];
+ const un=s.assessments.map((a,i)=>[a,i]).filter(([a])=>a.earned==null&&s.categories.some(c=>c.name===a.category));
+ $("#pnext").innerHTML=un.map(([a,i])=>`<option value="a${i}">${esc(a.name)} (${esc(a.category)}, out of ${a.max})</option>`).join("")+`<option value="new">Something not on my list yet</option>`;
+ const catSel=$("#pcat");catSel.innerHTML=s.categories.map((c,i)=>`<option value="${i}">${esc(c.name)}</option>`).join("");
+ const weighted=s.categories.findIndex(c=>(+c.weight||0)>0),chosen=s.categories[+catSel.value];
+ if(weighted>=0&&(!chosen||(+chosen.weight||0)<=0))catSel.value=String(weighted);
+ $("#pnew").hidden=$("#pnext").value!=="new"}
+function maxOf(){const v=$("#pnext").value;return v.startsWith("a")?D.subjects[P.sub].assessments[+v.slice(1)].max:(+$("#pmax").value||100)}
+function pbody(){const v=$("#pnext").value;return v.startsWith("a")?{subject:P.sub,assessment:+v.slice(1)}:{subject:P.sub,cat:+$("#pcat").value,max:+$("#pmax").value||100}}
+function buildWhat(pct){const mx=maxOf(),start=Math.round(mx*(pct??75)/100);
+ $("#pwhat").innerHTML=`<div class="whatrow"><input id="pws" type="range" min="0" max="${mx}" step="any" value="${start}" aria-label="Score"><input id="pwn" type="number" min="0" step="any" value="${start}" aria-label="Score out of ${fmtU(mx)}"></div><p class="mute small">Out of ${fmtU(mx)}.</p><div id="pwout" aria-live="polite"></div>`}
+async function fillPlanner(reset,t){const sub=D.subjects[P.sub];
+ if(!sub.categories.length){const o=$("#pneed");if(o)o.innerHTML=`<div class="msg warn">This subject has no grading categories, so there is nothing to plan against yet. <a href="#/subjects/${P.sub}">Set up its grading breakdown</a> first.</div>`;const w=$("#pwhat");if(w)w.innerHTML="";return}
+ nextOptions();const r=E.evaluate(D.subjects[P.sub],D);if(t!==undefined&&t!==tok)return;
+ const note=$("#pnote");if(note)note.innerHTML=r.assessments?"":`<div class="msg warn">No scores recorded in ${esc(sub.name)} yet. The planner can still show what you'd need, but add a few scores first for an answer you can trust.</div>`;
+ if(reset)$("#pgoal").value=r.next?r.next.grade:SC.bands[0][1];
+ buildWhat(r.percentage);await Promise.all([runTarget(),runWhat()])}
+async function runTarget(){const g=$("#pgoal");if(!g)return;const pct=g.value==="pct";$("#pgp").hidden=!pct;const mx=maxOf();let r;
+ try{r=E.target(D,{...pbody(),mode:pct?"percent":"grade",grade:g.value,percent:+$("#pgpct").value||0})}catch(e){const o=$("#pneed");if(o)o.innerHTML=`<div class="msg bad">${esc(e.message)}</div>`;return}
+ const o=$("#pneed");if(!o)return;if(r.error){o.innerHTML=`<div class="msg bad">${esc(r.error)}</div>`;return}
+ const A=(k,eb,big,txt)=>`<div class="answer ${k}"><div class="eyebrow">${eb}</div><div class="big">${esc(big)}</div><p class="sub">${esc(txt)}</p></div>`;
+ const goal=pct?`${fmtU(r.target)}% overall`:`Grade ${g.value}, which starts at ${fmtU(r.target)}% overall`;
+ o.innerHTML=({needed:()=>A("","What you need",`${fmtU(r.score)} / ${fmtU(mx)}`,`That is ${fmtU(r.pct)}% on this assessment. It gets you to ${goal}.`),
+  already_secured:()=>A("ok","Good news","Already secured",`Even a 0 keeps you at ${goal}.`),
+  impossible:()=>A("bad","Out of reach",`${fmtU(r.score)} / ${fmtU(mx)}`,`This one assessment can't get you to ${goal}. It would take ${fmtU(r.pct)}%. Try a lower goal.`),
+  no_effect:()=>`<div class="msg">That category counts 0% of the grade, so it can't change your grade. Pick a category that counts.</div>`}[r.status])()}
+async function runWhat(){const n=$("#pwn");if(!n)return;let r;
+ try{r=E.whatif(D,{...pbody(),score:Math.round((+n.value||0)*100)/100})}catch(e){const o=$("#pwout");if(o)o.innerHTML=`<div class="msg bad">${esc(e.message)}</div>`;return}
+ const o=$("#pwout");if(!o)return;if(r.error){o.innerHTML=`<div class="msg bad">${esc(r.error)}</div>`;return}
+ const d=r.current==null?null:r.percentage-r.current;
+ o.innerHTML=`<div class="answer"><div class="eyebrow">You would finish at</div><div class="hero-row"><div class="big" data-count="${r.percentage}" data-ckey="what-${P.sub}">${fmt(r.percentage)}<small>%</small></div><span class="pill">${r.grade?"Grade "+esc(r.grade):"Grade undefined"}</span></div>${d==null?"":`<p class="sub">${d>=0?"Up":"Down"} ${fmt(Math.abs(d))} points from ${fmt(r.current)}% now.</p>`}</div>`;
+ animateCounts(o)}
+
+/* ---------- JUNARD, the AI assistant ---------- */
+const ACRONYM=[["J","Just"],["U","Ur"],["N","Very Nerdy"],["A","Assistant"],["R","Relatively"],["D","Decent"]];
+const JH=[]; // this visit's chat, kept in memory only
+const STARTERS=["What should I focus on this week?","Which subject is closest to a better grade?","Explain my GWA in simple words"];
+const junardReady=()=>/^https:\/\//.test(JUNARD_URL);
+// The only numbers JUNARD ever sees. They come from the engine, so the AI never has to do the math.
+function snapshot(){const o=E.overview(D),g=o.semester;
+ return{scale:"USeP. 1.00 is the best grade and 5.00 is failing, so a lower number is better.",rounding:D.rounding,policy:D.policy,
+  gwa:{value:g.gwa,status:g.status,subjectsCounted:g.counted,subjectsThatCount:g.eligible},
+  subjects:D.subjects.map((s,i)=>{const r=E.evaluate(s,D),row=o.rows[i],n=v=>v==null?null:+Number(v).toFixed(2);
+   return{name:s.name,units:row.total_units,nstp:!!s.nstp,markedFinal:!!s.finalized,percent:n(r.percentage),grade:r.grade,
+    pointsToNextGrade:r.next?{grade:r.next.grade,percentagePoints:n(r.next.points)}:null,
+    weightWithScores:n(r.weight_counted),emptyScores:row.ungraded,
+    categories:r.rows.map(c=>({name:c.name,weight:c.weight,percent:n(c.percentage)})),problems:r.errors,notes:r.warnings}})}}
+const jmsg=(who,text)=>`<div class="jm ${who}"><div class="jwho">${who==="user"?"You":"JUNARD"}</div><p>${esc(text).replace(/\n/g,"<br>")}</p></div>`;
+function drawLog(pending){const l=$("#jlog");if(!l)return;
+ l.innerHTML=jmsg("bot","Hey, I'm JUNARD. Ask me what to focus on this week or whether a grade is worth chasing, and I'll answer from your real numbers.")
+  +JH.map(m=>jmsg(m.role==="user"?"user":"bot",m.content)).join("")
+  +(pending?`<div class="jm bot"><div class="jwho">JUNARD</div><p class="mute">Thinking...</p></div>`:"");
+ const st=$("#jstart");if(st)st.hidden=JH.length>0;
+ l.lastElementChild.scrollIntoView({block:"nearest"})}
+function jerror(msg){const e=$("#jerr");if(e){e.textContent=msg||"";e.hidden=!msg}}
+async function askJunard(q){q=q.trim();if(!q||askJunard.busy||!junardReady()||!D.subjects.length)return;
+ askJunard.busy=true;jerror("");$("#jsend").disabled=true;$("#jq").value="";
+ const history=JH.slice(-8);JH.push({role:"user",content:q});drawLog(true);
+ const ctl=new AbortController(),to=setTimeout(()=>ctl.abort(),30000);
+ try{
+  const res=await fetch(JUNARD_URL,{method:"POST",headers:{"Content-Type":"application/json"},signal:ctl.signal,
+   body:JSON.stringify({question:q,history,context:snapshot()})});
+  const data=await res.json().catch(()=>({}));
+  if(!res.ok||!data.reply)throw new Error(data.error||"JUNARD could not answer right now.");
+  JH.push({role:"assistant",content:data.reply});
+ }catch(e){
+  JH.pop();const box=$("#jq");if(box)box.value=q; // take the question back so it can be sent again
+  jerror(e.name==="AbortError"?"That took too long. Try again in a moment.":e instanceof TypeError?"JUNARD could not be reached. Check your connection and try again.":e.message)}
+ finally{clearTimeout(to);askJunard.busy=false;const b=$("#jsend");if(b)b.disabled=false;drawLog(false)}}
+function viewAdviser(){const name=ACRONYM.map(([l,w])=>`<span class="acell"><b>${l}</b><small>${esc(w)}</small></span>`).join("");
+ const none=!D.subjects.length,ready=junardReady();
+ $("#view").innerHTML=`<h1 class="acro" aria-label="JUNARD, ${ACRONYM.map(x=>x[1]).join(", ")}">${name}</h1><p class="sub">Your AI adviser inside JAM. Ask about your grades and get advice based on your own subjects and scores.</p>
+ ${ready?"":`<div class="msg warn">JUNARD is not connected yet. Deploy worker.js, then paste its address into <code>JUNARD_URL</code> near the top of this page's script.</div>`}
+ ${none?`<div class="msg warn">JUNARD answers from your own numbers, so <a href="#/subjects/new">add a subject</a> and a few scores first.</div>`:""}
+ <div id="jlog" class="jlog" role="log" aria-live="polite"></div>
+ <div id="jstart" class="jstart">${STARTERS.map(t=>`<button class="btn ghost sm" type="button" data-q="${esc(t)}"${none||!ready?" disabled":""}>${esc(t)}</button>`).join("")}</div>
+ <div id="jerr" class="msg bad" role="alert" hidden></div>
+ <form class="chat" id="jform"><input id="jq" maxlength="400" autocomplete="off" placeholder="Ask JUNARD about your grades" aria-label="Ask JUNARD about your grades"${none||!ready?" disabled":""}><button class="btn" id="jsend"${none||!ready?" disabled":""}>Send</button></form>
+ <p class="mute small jnote">When you press Send, a summary of your subjects and scores goes to the AI so it can answer. Nothing is sent before that. JUNARD can suggest things, but it never changes your grades.</p>`;
+ drawLog(false);
+ $("#jform").onsubmit=e=>{e.preventDefault();askJunard($("#jq").value)};
+ $("#jstart").onclick=e=>{const b=e.target.closest("[data-q]");if(b&&!b.disabled)askJunard(b.dataset.q)}}
+
+/* ---------- events ---------- */
+const uniq=(list,base)=>{let n=base,i=2;while(list.some(x=>x.name===n))n=base+" "+i++;return n};
+document.addEventListener("click",e=>{const b=e.target.closest("[data-do]");if(b){if(b.dataset.do==="export")exportData();else if(b.dataset.do==="import")$("#impfile").click();else if(b.dataset.do==="clear")clearAll();return}
+ const t=e.target.closest("[data-act]");if(!t)return;const s=D.subjects[cur],a=t.dataset.act;
+ if(a==="openbrk"){const d=$("#brk");if(d){d.open=true;d.scrollIntoView({block:"start"});const f=d.querySelector("input");if(f)f.focus({preventScroll:true})}return}
+ if(a==="wstep"){const ci=+t.dataset.ci,c=s&&s.categories[ci];if(!c)return;syncWeight(ci,(+c.weight||0)+(+t.dataset.d));touch();
+  const f=document.querySelector(`.wctl input[data-ci="${ci}"]`);if(f)f.focus({preventScroll:true});return}
+ if(a==="addasm"){const c=s.categories[+t.dataset.c],mine=s.assessments.filter(x=>x.category===c.name),last=mine[mine.length-1],single=oneShot(c);
+  if(single&&mine.length)return;
+  s.assessments.push({category:c.name,name:single?c.name:`${c.name} ${mine.length+1}`,earned:null,max:last?last.max:100});drawScores();touch();
+  const f=document.querySelector(`[data-a="${s.assessments.length-1}"][data-f="earned"]`);if(f)f.focus()}
+ if(a==="delasm"){const i=+t.dataset.a,item=s.assessments.splice(i,1)[0];drawScores();touch();
+  pushUndo("Score removed",()=>{s.assessments.splice(Math.min(i,s.assessments.length),0,item);redrawCur(s);touch()})}
+ if(a==="addcat"){s.categories.push({name:uniq(s.categories,"New category"),weight:0,method:"total_points"});drawCats();drawScores();touch()}
+ if(a==="delcat"&&confirm("Delete this category and its scores?")){const ci=+t.dataset.ci,cat=s.categories[ci];
+  const gone=s.assessments.map((x,i)=>({a:x,i})).filter(o=>o.a.category===cat.name);
+  s.categories.splice(ci,1);s.assessments=s.assessments.filter(x=>x.category!==cat.name);drawCats();drawScores();touch();
+  pushUndo("Category removed",()=>{s.categories.splice(Math.min(ci,s.categories.length),0,cat);
+   gone.forEach(o=>s.assessments.splice(Math.min(o.i,s.assessments.length),0,o.a));redrawCur(s);touch()})}
+ if(a==="delsub"&&confirm("Delete this subject and all its scores?")){D.subjects.splice(cur,1);cur=0;P.sub=null;touch();location.hash="#/subjects"}});
+document.addEventListener("submit",async e=>{if(e.target.id!=="addf")return;e.preventDefault();const n=$("#newname").value.trim();if(!n)return;
+ const btn=e.target.querySelector("button");btn.disabled=true;
+ try{const s=E.newSubject(n,Math.max(0,+$("#newlec").value||0),Math.max(0,+$("#newlab").value||0));D.subjects.push(s);touch();location.hash="#/subjects/"+(D.subjects.length-1)}
+ catch(err){banner(err.message);btn.disabled=false}});
+document.addEventListener("input",e=>{const t=e.target;
+ if(t.dataset.a!==undefined&&t.tagName==="INPUT"){const a=D.subjects[cur].assessments[+t.dataset.a],f=t.dataset.f;a[f]=t.type==="number"?(t.value===""?(f==="earned"?null:0):parseFloat(t.value)):t.value;touch()}
+ else if(t.dataset.ci!==undefined&&t.dataset.f==="weight"){syncWeight(+t.dataset.ci,t.value===""?0:parseFloat(t.value),t);touch()}
+ else if(t.id==="slec"||t.id==="slab"){const s=D.subjects[cur];s[t.id==="slec"?"lecture_units":"lab_units"]=Math.max(0,parseFloat(t.value)||0);s.units=+(s.lecture_units+s.lab_units).toFixed(2);$("#utotal").textContent=utotalText(s);touch()}
+ else if(t.id==="pws"||t.id==="pwn"){const o=t.id==="pws"?$("#pwn"):$("#pws");o.value=t.id==="pws"?fmtU(+t.value):t.value;clearTimeout(runWhat.t);runWhat.t=setTimeout(runWhat,120)}
+ else if(t.id==="pgpct"||t.id==="pmax"){clearTimeout(runTarget.t);runTarget.t=setTimeout(()=>{if(t.id==="pmax")buildWhat();runTarget();runWhat()},200)}});
+document.addEventListener("change",async e=>{const t=e.target,s=D.subjects[cur];
+ if(t.id==="rnd"){D.rounding=t.value;return touch()}if(t.id==="pol"){D.policy=t.value;return touch()}
+ if(t.id==="sname"){s.name=t.value.trim()||"Untitled";return touch()}
+ if(t.id==="sfinal"){s.finalized=t.checked;return touch()}
+ if(t.id==="snstp"){s.nstp=t.checked;return touch()}
+ if(t.id==="psub"){P.sub=+t.value;return fillPlanner(true)}
+ if(t.id==="pnext"){$("#pnew").hidden=t.value!=="new";buildWhat();return Promise.all([runTarget(),runWhat()])}
+ if(t.id==="pcat"||t.id==="pgoal"){buildWhat();return Promise.all([runTarget(),runWhat()])}
+ if(t.dataset.a!==undefined&&t.dataset.f==="category"){s.assessments[+t.dataset.a].category=t.value;drawScores();return touch()}
+ if(t.dataset.ci===undefined)return;const c=s.categories[+t.dataset.ci];
+ if(t.dataset.f==="method"){c.method=t.value;return touch()}
+ if(t.dataset.f==="weight"){const v=Math.max(0,Math.min(100,parseFloat(t.value)||0));syncWeight(+t.dataset.ci,v,t);if(t.value!==String(v))t.value=v;touch();return}
+ if(t.dataset.f==="name"){const old=t.dataset.old,nu=t.value.trim()||old;c.name=nu;s.assessments.forEach(a=>{if(a.category===old)a.category=nu});t.dataset.old=nu;t.value=nu;drawScores();brkLine();touch()}});
+$("#about").onclick=()=>{const d=$("#about-dlg");d.showModal?d.showModal():d.setAttribute("open","")};
+$("#rules").onclick=()=>{$("#rnd").value=D.rounding;$("#pol").value=D.policy;
+ $("#scaleinfo").textContent=`Grade scale is ${SC.name}, from the ${SC.source}. It is not verified for this term, so check it with your school.`;
+ const d=$("#dlg");d.showModal?d.showModal():d.setAttribute("open","")};
+$("#databtn").onclick=()=>{const d=$("#data-dlg");d.showModal?d.showModal():d.setAttribute("open","")};
+$("#expbtn").onclick=exportData;
+$("#impbtn").onclick=()=>$("#impfile").click();
+$("#clrbtn").onclick=clearAll;
+ $("#impfile").onchange=e=>{const f=e.target.files[0];e.target.value="";if(f)importData(f)};
+const topbar=document.querySelector(".top"),onScroll=()=>topbar&&topbar.classList.toggle("scrolled",scrollY>6);
+addEventListener("scroll",onScroll,{passive:true});onScroll();
+addEventListener("keydown",e=>{if(e.ctrlKey||e.metaKey||e.altKey||e.defaultPrevented||!/^[1-4]$/.test(e.key))return;
+ const t=e.target;if(t&&(/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)||t.isContentEditable)||document.querySelector("dialog[open]"))return;
+ const r=ROUTES[+e.key-1];if(r)location.hash="#/"+r[0]});
+boot();
+</script></body></html>

@@ -1,0 +1,4 @@
+# JAM stores grades in the visitor's own browser, but nothing here needs
+# to appear in search results, so ask crawlers to stay out of the whole site.
+User-agent: *
+Disallow: /

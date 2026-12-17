@@ -1,0 +1,18 @@
+# Secrets
+.env
+.env.*
+.dev.vars
+
+# Real grade data
+gradeos_data.json
+
+# Python leftovers
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# Cloudflare and Node
+node_modules/
+.wrangler/
